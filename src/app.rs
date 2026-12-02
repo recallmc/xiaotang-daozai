@@ -106,6 +106,8 @@ const SWELL: (f32, f32) = (1.075, 1.13);
 /// 岛体一旦胀出画布，左边会被窗口直接平切 —— 收起态已经顶到 `resident_limit()`
 /// 时最明显（608 × 1.075 ≈ 654 > 640），看上去就是「左边圆角被截断」。
 const SWELL_MARGIN: f32 = 16.0;
+/// 常驻内容缩到多小还算「看得清」。低于这个比例就当成放不下（宁可少显示设备）。
+const MIN_RESIDENT_FIT: f32 = 0.75;
 // 展开：欠阻尼，末段约 5% 过冲后回落；高度略软于宽度，像「垂落」下来。
 const OPEN_W: (f32, f32) = (330.0, 0.70);
 const OPEN_H: (f32, f32) = (290.0, 0.74);
@@ -952,6 +954,11 @@ pub struct App {
     pub displays:Vec<crate::display_layout::Display>,
     browser_at_top:bool,
     browser_minimal_active:bool,
+    /// 常驻条是否还有位置显示无线设备；false 表示被空间挤掉（设置页据此提示）。
+    pub(crate) wireless_bar_room:bool,
+    /// 无线诊断日志：上一次记录的状态签名与时间（状态变化才写，另加 10 分钟心跳）。
+    wireless_sig:String,
+    wireless_log_at:f64,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
     pub(crate) fluid:crate::fluid::Fluid,
@@ -1192,7 +1199,7 @@ impl App {
             music_artwork: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, wireless_bar_room:true, wireless_sig:String::new(), wireless_log_at:-60.0, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: "尚未连接".into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2405,7 +2412,6 @@ impl App {
         self.update_media(env,&ctx);
         let bell=self.notification_bell().is_some()&&!self.compact_notices();
         self.resident_power=(env.battery,env.charging);
-        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
         let performance_bar=self.performance_on_bar();
         let performance_visible=!env.fullscreen_hidden && !env.screen_locked &&
             (if self.open {self.page==PERFORMANCE_PAGE} else {performance_bar && self.notice.is_none() && !self.island_lyrics_active()});
@@ -2413,30 +2419,9 @@ impl App {
         self.performance.tick(self.module_on(PERFORMANCE_PAGE),performance_visible,performance_detail,&ctx);
         // 鼠标移开收起再移回来，接着看刚才的详情；切到别的页面才回到设置里的起始页。
         if self.page!=PERFORMANCE_PAGE {self.performance.view=None;}
-        if performance_bar {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_metrics));}
-        layout.reorder(&self.settings.resident_order);
-        for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
-        // 订阅流量是追加槽位：不算额度环，不改变额度组间距。
-        let sub_count=self.subscription_bar_count();
-        if sub_count>0 {let width=self.subscription_bar_width(&ctx);layout.append_subscription(width);}
-        let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
-            chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
-                .and_then(|today|ResidentDay::new(self.settings.resident_date,today))
-        };
-        if let Some(day)=resident_day.as_ref() {
-            let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
-            layout.set_clock_width(day.group_width(&ctx,clock.as_deref()));
-        }else {
-            if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
-            if self.settings.clock_seconds {layout.widen_clock(24.0);}
-        }
-
-        if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
-        if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
-        let wireless=self.wireless_resident();
-        // 放不下整组时不挤压其他常驻项，整组隐藏。
-        let wireless_w=self.wireless_bar_width();
-        if !wireless.is_empty()&&wireless_w<=self.resident_limit()-layout.width-12.0 {layout.append_bluetooth(wireless_w);}
+        let resident_day=self.resident_day(env);
+        let mut layout=self.resident_layout(&ctx,env,bell,performance_bar);
+        self.place_wireless_bar(&ctx,env,bell,&mut layout,performance_bar);
         #[cfg(feature="sdk-js")]
         {
             let suppress = self.effective_minimal() || self.notice.is_some() || self.hud_alpha > 0.003
@@ -3139,6 +3124,114 @@ impl App {
             self.screen.map_or(self.horizontal_width, |screen| screen.width().min(self.horizontal_width)) - 32.0
         };
         (limit - self.unread_stack_len(!self.side())).max(1.0)
+    }
+
+    /// 常驻布局：`performance` 决定要不要给系统监测留槽位（空间不足时可以只让出它）。
+    fn resident_layout(&self,ctx:&egui::Context,env:&Env,bell:bool,performance:bool)->Layout {
+        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
+        if performance {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_metrics));}
+        layout.reorder(&self.settings.resident_order);
+        for (position,extra) in self.quota_balance_layout(ctx){layout.balance_tail(position,extra);}
+        // 订阅流量是追加槽位：不算额度环，不改变额度组间距。
+        if self.subscription_bar_count()>0 {let width=self.subscription_bar_width(ctx);layout.append_subscription(width);}
+        let resident_day=self.resident_day(env);
+        if let Some(day)=resident_day.as_ref() {
+            let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
+            layout.set_clock_width(day.group_width(ctx,clock.as_deref()));
+        }else {
+            if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
+            if self.settings.clock_seconds {layout.widen_clock(24.0);}
+        }
+        if let Some(extra)=self.weather_pill_extra(ctx){ layout.widen(bar::WEATHER,extra); }
+        if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
+        layout
+    }
+
+    fn resident_day(&self,env:&Env)->Option<ResidentDay> {
+        if self.settings.resident_date==model::ResidentDate::Off {return None;}
+        chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
+            .and_then(|today|ResidentDay::new(self.settings.resident_date,today))
+    }
+
+    /// 无线设备常驻：按「整组 → 一台 → 让出性能条再试一次」的顺序找位置。
+    ///
+    /// 以前是「整组放得下才显示，否则整组隐藏」。常驻条一顶到宽度上限，
+    /// 用户怎么打开「常驻显示」都看不到设备，界面上也没有任何说明。
+    fn place_wireless_bar(&mut self,ctx:&egui::Context,env:&Env,bell:bool,layout:&mut Layout,performance_bar:bool) {
+        let was_room=self.wireless_bar_room;
+        self.wireless_bar_room=true;
+        if self.wireless_resident().is_empty() {
+            self.log_wireless_snapshot(layout,0.0,0.0);
+            return;
+        }
+        let full=self.wireless_bar_width();
+        let one=self.wireless_bar_width_for(1);
+        let mut placed=false;
+        if self.wireless_scale(layout,full).is_some() {layout.append_bluetooth(full);placed=true;}
+        else if self.wireless_scale(layout,one).is_some() {layout.append_bluetooth(one);placed=true;}
+        else if performance_bar {
+            // 缩到看不清了才考虑让位：先让出系统监测（性能条），把位置留给用户明确要看的设备。
+            let mut alt=self.resident_layout(ctx,env,bell,false);
+            if self.wireless_scale(&alt,full).is_some() {alt.append_bluetooth(full);*layout=alt;placed=true;}
+            else if self.wireless_scale(&alt,one).is_some() {alt.append_bluetooth(one);*layout=alt;placed=true;}
+        }
+        if !placed {
+            self.wireless_bar_room=false;
+            if was_room {self.log_wireless_drop(full,one,layout);}
+        }
+        self.log_wireless_snapshot(layout,full,one);
+    }
+
+    /// 加上这一组设备后常驻内容会被 `resident_fit` 缩到多少；低于 `MIN_RESIDENT_FIT` 就当放不下。
+    ///
+    /// 不能直接比绝对宽度：常驻条本来就常常比上限宽（超出部分靠等比缩小塞进去），
+    /// 用「宽度必须小于上限」判断，整组会永远被判为放不下 —— 这就是设置看起来没生效的原因。
+    fn wireless_scale(&self,layout:&Layout,width:f32)->Option<f32> {
+        let target=layout.width+width+12.0;
+        let fit=(self.resident_limit()/target).min(1.0);
+        (fit>=MIN_RESIDENT_FIT).then_some(fit)
+    }
+
+    /// 每 30 秒记一条无线设备快照：设备数量/电量、条宽、缩放比、有没有放上去。
+    ///
+    /// 「常驻显示设置没生效」的排查全靠它：能区分「没识别到设备」「设备没有电量读数」
+    /// 「放不下」三种情况。
+    fn log_wireless_snapshot(&mut self,layout:&Layout,full:f32,one:f32) {
+        if self.t-self.wireless_log_at<30.0 {return;}
+        let shown=layout.x.get(bar::BLUETOOTH).copied().flatten().is_some();
+        let signature=format!("{}|{}|{}",self.wireless_devices.len(),self.wireless_resident().len(),shown);
+        // 状态没变就不写，另外每 10 分钟留一条心跳，避免诊断日志无限增长。
+        if signature==self.wireless_sig && self.t-self.wireless_log_at<600.0 {return;}
+        self.wireless_sig=signature;
+        self.wireless_log_at=self.t;
+        use std::io::Write;
+        let all=if self.wireless_devices.is_empty() {"无".to_owned()} else {
+            self.wireless_devices.iter()
+                .map(|d|format!("{}({:?}·{})",d.name,d.kind,d.battery.map_or("无电量".to_owned(),|b|format!("{b}%"))))
+                .collect::<Vec<_>>().join("，")
+        };
+        let resident=self.wireless_resident();
+        let shown=if layout.x.get(bar::BLUETOOTH).copied().flatten().is_some() {"是"} else {"否"};
+        let dir=crate::model::config_dir().join("diagnostics");
+        let _=std::fs::create_dir_all(&dir);
+        if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(dir.join("resident.log")) {
+            let _=writeln!(file,"t={:.0} 设备={}｜常驻候选={}｜条宽={:.0} 上限={:.0} 整组={:.0} 单台={:.0} 缩放={:.2}｜已显示={}｜开关 show_bluetooth={} custom={} pinned={:?}",
+                self.t,all,resident.len(),layout.width,self.resident_limit(),full,one,
+                self.resident_limit()/(layout.width+one+12.0).max(1.0),shown,self.settings.show_bluetooth,
+                self.settings.bluetooth_resident_custom,self.settings.bluetooth_pinned);
+        }
+    }
+
+    /// 空间不足、设备常驻显示不出来时留一条记录（只在状态变化时写）。
+    fn log_wireless_drop(&self,full:f32,one:f32,layout:&Layout) {
+        use std::io::Write;
+        let dir=crate::model::config_dir().join("diagnostics");
+        let _=std::fs::create_dir_all(&dir);
+        if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(dir.join("resident.log")) {
+            let target=layout.width+one+12.0;
+            let _=writeln!(file,"t={:.1} 无线设备未显示：条宽 {:.0}，加设备后需 {:.0}/{:.0}，缩放 {:.2} 低于下限（上限 {:.0}）",
+                self.t,layout.width,layout.width+full+12.0,target,self.resident_limit()/target,self.resident_limit());
+        }
     }
 
     /// 并入岛体的图标与主内容共用停靠中线；展开后独立显示的胶囊自行定位。

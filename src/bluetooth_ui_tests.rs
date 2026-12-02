@@ -618,3 +618,70 @@ fn reading_age_switches_to_hours_and_days(){
         assert_eq!(duration_text(secs),text,"{secs} 秒");
     }
 }
+
+/// 常驻条被其它组件占满时，用户打开「常驻显示」也要能看到设备。
+///
+/// 以前只要整组放不下就整组隐藏，且没有任何提示 —— 设置看起来完全没生效。
+/// 现在按「整组 → 一台 → 让出性能条」的顺序按缩放比找位置。
+#[test]
+fn wireless_resident_shows_up_when_the_bar_is_full() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.pet = true;
+    h.app.settings.resident_date = crate::model::ResidentDate::Lunar;
+    h.app.settings.clock_period = 2;
+    h.app.settings.show_performance = true;
+    h.app.settings.performance_bar = crate::performance::BarStyle::Gauges;
+    h.quota_accounts(8);
+    h.bt = fixture();
+    for _ in 0..40 {
+        h.cursor = None;
+        h.frame(vec![]);
+    }
+    let layout = &h.app.resident.target;
+    assert!(h.app.wireless_bar_room, "设备应能显示");
+    assert!(layout.x[crate::bar_layout::BLUETOOTH].is_some(), "常驻条已满时也要给设备留位置");
+    let slot = layout.widths[crate::bar_layout::BLUETOOTH];
+    assert!(slot > 0.0 && slot <= h.app.wireless_bar_width() + 0.5, "槽位应为整组或降级后的更窄值：{slot}");
+}
+
+/// 缩到看不清时让出性能条，把位置留给用户明确要看的设备。
+#[test]
+fn wireless_resident_makes_room_by_dropping_the_performance_bar() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.pet = true;
+    h.app.settings.resident_date = crate::model::ResidentDate::Lunar;
+    h.app.settings.clock_period = 2;
+    h.app.settings.show_performance = true;
+    h.app.settings.performance_bar = crate::performance::BarStyle::Gauges;
+    h.app.set_page_visible(crate::app::PERFORMANCE_PAGE, true);
+    h.quota_accounts(15);
+    h.bt = fixture();
+    for _ in 0..40 {
+        h.cursor = None;
+        h.frame(vec![]);
+    }
+    let layout = &h.app.resident.target;
+    assert!(h.app.wireless_bar_room, "设备应能显示");
+    assert!(layout.x[crate::bar_layout::BLUETOOTH].is_some(), "应让出性能条后显示设备");
+    assert!(layout.x[crate::bar_layout::PERFORMANCE].is_none(), "性能条应让位给设备");
+}
+
+/// 让出性能条也放不下时，至少要把「显示不出来」这件事记下来并让设置页能提示。
+#[test]
+fn wireless_resident_reports_when_there_is_no_room_at_all() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.pet = true;
+    h.app.settings.resident_date = crate::model::ResidentDate::Lunar;
+    h.app.settings.performance_bar = crate::performance::BarStyle::Gauges;
+    h.quota_accounts(24);
+    h.bt = fixture();
+    for _ in 0..40 {
+        h.cursor = None;
+        h.frame(vec![]);
+    }
+    assert!(!h.app.wireless_bar_room, "确实放不下时应标记为显示不出来");
+    assert!(h.app.resident.target.x[crate::bar_layout::BLUETOOTH].is_none());
+}

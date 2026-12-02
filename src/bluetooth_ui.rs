@@ -314,8 +314,16 @@ impl App {
     }
     /// 常驻条上无线设备一组的宽度（含设备之间 8 的间距）。
     pub(crate) fn wireless_bar_width(&self)->f32 {
+        self.wireless_bar_width_for(usize::MAX)
+    }
+    /// 只显示前 `count` 台设备时需要的宽度：常驻条放不下整组时按台降级用。
+    ///
+    /// `draw_wireless_bar` 按槽位宽度摆放、放不下的设备直接跳过，
+    /// 所以只要给一个更窄的槽位，就自然是「只显示前 N 台」，顺序与常驻候选一致（电量低的在前）。
+    pub(crate) fn wireless_bar_width_for(&self,count:usize)->f32 {
         let devices=self.wireless_resident();
-        devices.iter().map(|d|self.resident_slot(d)).sum::<f32>()+8.0*devices.len().saturating_sub(1) as f32
+        let take=devices.len().min(count);
+        devices.iter().take(take).map(|d|self.resident_slot(d)).sum::<f32>()+8.0*take.saturating_sub(1) as f32
     }
     /// 常驻条：静止的小环 + 数字，不走流光、不呼吸。
     pub(crate) fn draw_wireless_bar(&mut self,c:&Card,cx:f32,layout:&bar_layout::Layout) {
@@ -483,6 +491,9 @@ impl App {
         settings_control_row_right(ui,"常驻设备",|ui|{settings_segmented(ui,&mut custom,&[(false,"自动"),(true,"自定义")],62.0);});
         self.settings.bluetooth_resident_custom=custom;
         settings_hint(ui,if custom {"优先显示所选设备中电量较低的设备"} else {"自动挑电量最低的设备常驻"});
+        if !self.wireless_bar_room && self.settings.show_bluetooth && !self.wireless_resident().is_empty() {
+            settings_hint(ui,"常驻条已占满，设备暂时显示不出来：请关闭部分常驻项（例如系统性能条），或减少额度环数量");
+        }
         if custom {
             let mut devices=self.wireless_devices.iter().filter(|d|d.kind!=DeviceKind::Receiver24G).peekable();
             if devices.peek().is_none() {settings_hint(ui,"连接蓝牙设备后可以在这里勾选");}

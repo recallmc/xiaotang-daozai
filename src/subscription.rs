@@ -137,7 +137,12 @@ impl State {
     }
 
     fn merge_verge(&mut self) {
-        for mut item in verge_items() {
+        self.merge_items(verge_items());
+    }
+
+    /// 把 Clash 快照合并进列表：**只按 id 判断是否已存在**。
+    fn merge_items(&mut self, incoming: Vec<Item>) {
+        for mut item in incoming {
             if self.hidden.contains(&item.id) { continue; }
             if let Some(name) = self.names.get(&item.id) { item.name = name.clone(); }
             if let Some(existing) = self.items.iter_mut().find(|existing| existing.id == item.id) {
@@ -148,7 +153,9 @@ impl State {
                 existing.updated = item.updated;
                 existing.name = item.name;
                 existing.source = item.source;
-            } else if !self.items.iter().any(|existing| existing.name.trim().eq_ignore_ascii_case(item.name.trim())) {
+            } else {
+                // 只按 id 判断是否已存在。以前还会"名字已存在就跳过"，
+                // 于是两个订阅商名字相同（或都叫「Clash 订阅」）时，后一个永远同步不进来。
                 self.items.push(item);
             }
         }
@@ -171,9 +178,23 @@ impl State {
         if self.next_auto <= 0.0 { self.next_auto = now + AUTO_REFRESH_SECS; return; }
         if now < self.next_auto { return; }
         self.next_auto = now + AUTO_REFRESH_SECS;
-        if self.loading || self.active.is_some() { return; }
-        if !self.items.iter().any(|item| item.kind == "link") { return; }
+        let blocked = if self.loading || self.active.is_some() { "上一轮请求还没结束" } else if !self.has_refreshable() { "没有可刷新的订阅" } else { "" };
+        if !blocked.is_empty() { diag(&format!("t={now:.1} 自动刷新跳过：{blocked}")); return; }
+        diag(&format!("t={now:.1} 自动刷新开始"));
         self.refresh(true);
+    }
+
+    /// 是否存在可刷新的条目：手动链接要有地址；Clash 快照的地址在 `profiles.yaml` 里，
+    /// 刷新时才解析，所以只看种类。
+    ///
+    /// 以前这里写的是 `any(kind == "link")`，只用 Clash 订阅（没有手动链接）的用户
+    /// 就永远不会自动刷新流量 —— 岛上的百分比一直停在导入时的值。
+    fn has_refreshable(&self) -> bool {
+        self.items.iter().any(|item| match item.kind.as_str() {
+            "link" => !item.url.is_empty(),
+            "verge" => true,
+            _ => false,
+        })
     }
 
     pub(crate) fn poll(&mut self) {
@@ -195,9 +216,11 @@ impl State {
                         item.updated = now();
                         item.error.clear();
                         self.succeeded = true;
+                        diag(&format!("{id} 刷新成功：{}/{} 字节", item.upload + item.download, item.total));
                     }
                     Err(error) => {
                         if self.batch_error.is_empty() { self.batch_error = error.clone(); }
+                        diag(&format!("{id} 刷新失败：{error}"));
                         item.error = error;
                         self.failed = true;
                     }
@@ -329,7 +352,8 @@ impl State {
         if targets.is_empty() {
             self.active = None;
             self.loading = false;
-            self.note = "没有可刷新的订阅（未找到订阅链接）".into();
+            // 自动刷新拿不到地址时静默跳过：别每 5 分钟把页内提示改成一条无关的说明。
+            if !auto { self.note = "没有可刷新的订阅（未找到订阅链接）".into(); }
             return;
         }
         self.active = Some(if auto { Active::Auto } else { Active::Refresh });
@@ -349,24 +373,56 @@ impl State {
         self.save();
         let added = self.items.iter().filter(|item| item.is_verge() && !before.contains_key(&item.id)).count();
         let updated = self.items.iter().filter(|item| item.is_verge()).filter(|item| before.get(&item.id).is_some_and(|old| *old != (item.upload, item.download, item.total, item.expire))).count();
-        self.note = if added + updated > 0 { format!("已从 Clash 同步：新增 {added}，更新 {updated}") } else { "已从 Clash 同步，订阅没有变化".into() };
+        let mut note = if added + updated > 0 { format!("已从 Clash 同步：新增 {added}，更新 {updated}") } else { "已从 Clash 同步，订阅没有变化".into() };
+        let skipped = self.hidden_restorable();
+        if skipped > 0 { note.push_str(&format!("；另有 {skipped} 个已移除的订阅仍在 Clash 中，可点「恢复已移除」找回")); }
+        self.note = note;
+    }
+
+    /// 是否有被移除（hidden）的 Clash 订阅记录；不读配置文件，可每帧调用。
+    pub(crate) fn has_hidden(&self) -> bool { !self.hidden.is_empty() }
+
+    fn hidden_restorable(&self) -> usize {
+        let urls = verge_urls();
+        self.hidden.iter().filter(|id| urls.contains_key(*id)).count()
+    }
+
+    /// 把「已移除但 Clash 里仍然存在」的订阅重新加回来。
+    ///
+    /// 以前删除 Clash 订阅会写进 hidden，同步时永久跳过，界面上也没有任何恢复入口 ——
+    /// 用户误删一次，之后就永远少一条订阅。
+    pub(crate) fn restore_hidden(&mut self) {
+        let urls = verge_urls();
+        let before = self.hidden.len();
+        self.hidden.retain(|id| !urls.contains_key(id));
+        if self.hidden.len() == before {
+            self.note = "没有可恢复的订阅（Clash 中已不存在）".into();
+            return;
+        }
+        self.merge_verge();
+        self.dedupe();
+        self.save();
+        self.note = "已恢复 Clash 中仍存在的订阅".into();
     }
 
     fn dedupe(&mut self) {
-        // 同一来源以导入链接为准：清掉对应 host 的 Clash 镜像。
-        let link_sources: HashSet<String> = self.items.iter().filter(|item| item.kind == "link")
-            .map(|item| item.source.trim().to_lowercase()).filter(|source| !source.is_empty()).collect();
-        self.items.retain(|item| !item.is_verge() || item.source.trim().is_empty() || !link_sources.contains(&item.source.trim().to_lowercase()));
-        // 再按名称去重；保留多个同名的手动链接。
-        let mut seen: HashMap<String, bool> = HashMap::new();
+        // 同一份订阅用链接导入后，不再重复显示它的 Clash 镜像。
+        // 匹配条件必须是「同主机 + 同名」：只比主机的话，同一家机场的其它订阅
+        // 会连带被删掉，同步出来就少一条。
+        let mirrors: HashSet<(String, String)> = self.items.iter()
+            .filter(|item| item.kind == "link")
+            .map(|item| (item.source.trim().to_lowercase(), item.name.trim().to_lowercase()))
+            .filter(|(source, name)| !source.is_empty() && !name.is_empty())
+            .collect();
         self.items.retain(|item| {
-            let key = item.name.trim().to_lowercase();
-            if key.is_empty() { return true; }
-            match seen.get(&key) {
-                None => { seen.insert(key, item.is_verge()); true }
-                Some(existing_verge) => !(*existing_verge || item.is_verge()),
-            }
+            if !item.is_verge() { return true; }
+            let source = item.source.trim().to_lowercase();
+            if source.is_empty() { return true; }
+            !mirrors.contains(&(source, item.name.trim().to_lowercase()))
         });
+        // 只按 id 去重：名字相同的不同订阅（同机场多套餐、都叫「Clash 订阅」）必须各自保留。
+        let mut seen: HashSet<String> = HashSet::new();
+        self.items.retain(|item| seen.insert(item.id.clone()));
         self.prefer_link_selected();
     }
 }
@@ -442,6 +498,7 @@ impl App {
                 let refresh = if self.subscriptions.loading { "刷新中…" } else { "刷新流量" };
                 if ui.add_enabled(!self.subscriptions.loading, egui::Button::new(refresh)).on_hover_text("直接请求订阅链接，读取订阅商 subscription-userinfo；不使用 Clash 缓存或本地连接统计").clicked() { self.subscriptions.refresh_all(); }
                 if ui.add_enabled(!self.subscriptions.loading, egui::Button::new("从 Clash 同步")).on_hover_text("仅在点击时读取 Clash Verge 订阅，刷新不会自动同步").clicked() { self.subscriptions.sync_verge(); }
+                if self.subscriptions.has_hidden() && ui.button("恢复已移除").on_hover_text("把之前在岛仔里移除、但 Clash 中仍存在的订阅加回来").clicked() { self.subscriptions.restore_hidden(); }
             });
         });
         ui.add_space(6.0);
@@ -799,6 +856,16 @@ fn verge_item((uid, kind, name, url, updated, upload, download, total, expire): 
     })
 }
 
+/// 订阅相关诊断：只写 `diagnostics/subscription.log`，便于排查「流量不自动刷新」。
+fn diag(line: &str) {
+    use std::io::Write;
+    let dir = crate::model::config_dir().join("diagnostics");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("subscription.log")) else { return; };
+    let stamp = chrono::Local::now().format("%m-%d %H:%M:%S");
+    let _ = writeln!(file, "[{stamp}] {line}");
+}
+
 fn digest(value: &str) -> String {
     ring::digest::digest(&ring::digest::SHA256, value.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -840,4 +907,92 @@ fn reset_text(item: &Item) -> String {
 
 fn expire_text(expire: u64) -> String {
     if expire == 0 { "长期有效".into() } else { date_text(expire) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, kind: &str, name: &str, source: &str, url: &str) -> Item {
+        Item {
+            id: id.into(), name: name.into(), kind: kind.into(), url: url.into(), source: source.into(),
+            upload: 0, download: 0, total: 0, expire: 0, reset: 0, reset_day: 0, updated: 0, error: String::new(),
+        }
+    }
+
+    fn state() -> State { State::load() }
+
+    /// 名字相同的两个 Clash 订阅是不同条目，必须都同步进来。
+    ///
+    /// 以前 `merge_verge` 会"名字已存在就跳过"，于是同机场的两个套餐、
+    /// 或都叫「Clash 订阅」的条目，只有第一个能出现。
+    #[test]
+    fn merge_keeps_clash_profiles_with_the_same_name() {
+        let mut state = state();
+        state.merge_items(vec![
+            item("verge:a", "verge", "机场", "a.example", ""),
+            item("verge:b", "verge", "机场", "b.example", ""),
+        ]);
+        assert_eq!(state.items.len(), 2, "同名但 id 不同的订阅都应保留");
+        // 再来一轮同步（内容变化）仍然只有两条，不重复追加。
+        state.merge_items(vec![
+            item("verge:a", "verge", "机场", "a.example", ""),
+            item("verge:b", "verge", "机场", "b.example", ""),
+        ]);
+        assert_eq!(state.items.len(), 2);
+    }
+
+    /// 已移除（hidden）的订阅不会被同步回来，但数量可以查出来并恢复。
+    #[test]
+    fn removed_verge_profile_stays_hidden_until_restored() {
+        let mut state = state();
+        state.hidden.insert("verge:a".into());
+        state.merge_items(vec![item("verge:a", "verge", "机场", "a.example", "")]);
+        assert!(state.items.is_empty(), "已移除的订阅不应被同步回来");
+        assert!(state.has_hidden());
+    }
+
+    /// 链接和 Clash 指向同一份订阅时只留一份；但「同主机不同订阅」不能连带删掉。
+    #[test]
+    fn dedupe_only_drops_the_mirror_with_the_same_host_and_name() {
+        let mut state = state();
+        state.items = vec![
+            item("link:1", "link", "机场 A", "a.example", "https://a.example/sub"),
+            item("verge:a", "verge", "机场 A", "a.example", ""),
+            item("verge:b", "verge", "机场 B", "a.example", ""),
+        ];
+        state.dedupe();
+        let ids: Vec<_> = state.items.iter().map(|item| item.id.as_str()).collect();
+        assert!(ids.contains(&"link:1"));
+        assert!(!ids.contains(&"verge:a"), "同一份订阅的 Clash 镜像应让位给链接");
+        assert!(ids.contains(&"verge:b"), "同主机的其它订阅不能被一起删掉");
+    }
+
+    /// 只有 Clash 订阅（没有手动链接）时也要自动刷新流量。
+    ///
+    /// 以前 `tick` 只要 `kind == "link"` 才刷新，这类用户永远停在导入时的百分比。
+    #[test]
+    fn only_clash_subscriptions_are_still_refreshable() {
+        let mut state = state();
+        state.items = vec![item("verge:a", "verge", "机场", "a.example", "")];
+        assert!(state.has_refreshable(), "Clash 快照也算可刷新目标");
+        state.items = vec![item("script:1", "script", "脚本", "本地脚本", "C:/x.js")];
+        assert!(!state.has_refreshable(), "脚本没有流量接口");
+        state.items = vec![item("link:1", "link", "空链接", "a.example", "")];
+        assert!(!state.has_refreshable(), "没有地址的链接不刷新");
+        state.items = vec![item("link:1", "link", "机场", "a.example", "https://a.example/sub")];
+        assert!(state.has_refreshable());
+    }
+
+    /// 自动刷新没有可请求的地址时，不能把页内提示改成噪音。
+    #[test]
+    fn automatic_refresh_without_targets_keeps_the_note() {
+        let mut state = state();
+        state.note = "已从 Clash 同步：新增 1".into();
+        state.refresh(true);
+        assert_eq!(state.note, "已从 Clash 同步：新增 1");
+        // 手动刷新仍然给出说明。
+        state.refresh(false);
+        assert!(state.note.contains("没有可刷新的订阅"));
+    }
 }

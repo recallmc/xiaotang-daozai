@@ -11891,3 +11891,4 @@ fn lifted_island_never_grows_past_the_canvas() {
     assert!(sx > 1.01, "拿起应确实放大（否则这条测试是空的）：{sx}");
     assert!(drawn <= crate::app::WIN_W - 16.0 + 0.5, "拿起放大后绘制宽度 {drawn} 超出画布");
 }
+
