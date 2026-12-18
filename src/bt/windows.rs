@@ -131,15 +131,37 @@ fn read_gatt(target:&Target,stop:&AtomicBool)->Option<Sample> {
 }
 
 #[derive(Default)]
-struct PollSchedule { last:Option<Instant>, targets:Vec<(String,u64)> }
+struct PollSchedule {
+    last:Option<Instant>,
+    targets:Vec<(String,u64)>,
+    /// 上一轮 `begin_read` 里每个目标的时间：用来判断哪些是本次新出现的。
+    last_seen:Vec<(String,u64)>,
+    /// 新设备刚连上时第一次读常常落空：Windows 的 GATT 服务/电量节点还没生成。
+    /// 这段时间内按这个间隔重试，而不是等满 60 秒。
+    warmup:Option<Instant>,
+}
 impl PollSchedule {
+    /// 距离上一次读取是否已经到 60 秒。
     fn due(&self,now:Instant)->bool {
         self.last.is_none_or(|at|now.saturating_duration_since(at)>=Duration::from_secs(60))
     }
+    /// 本轮该不该发起读取。
+    ///
+    /// 触发条件：① 到了 60 秒的周期；② 出现了上一轮没见过的目标（首次连接，或同一地址换了一次 session）；
+    /// ③ 还在「刚连上」的预热窗口里（前 30 秒每 5 秒重试一次）。
+    /// 以前只有 ①：设备刚连上时第一次查询若撞上「Windows 电量节点还没生成」，要再等满 60 秒才能重读，
+    /// 这就是首次连接电量半天不出来的原因。
     fn begin_read(&mut self,now:Instant,targets:Vec<(String,u64)>)->bool {
-        if !self.due(now)&&targets==self.targets {return false;}
+        let fresh=targets.iter().any(|target|!self.last_seen.contains(target));
+        let warm=self.warmup.is_some_and(|until|now<until)
+            &&self.last.is_none_or(|at|now.saturating_duration_since(at)>=Duration::from_secs(5));
+        if !self.due(now)&&!fresh&&!warm {return false;}
+        let empty=targets.is_empty();
         self.last=Some(now);
+        self.last_seen=targets.clone();
         self.targets=targets;
+        if fresh {self.warmup=Some(now+Duration::from_secs(30));}
+        if empty {self.warmup=None;}
         true
     }
 }
@@ -203,6 +225,27 @@ pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>) {
 mod tests {
     use super::*;
 
+    /// 首次连接后的预热窗口：第一次读取落空（节点还没生成）时，5 秒后要重试，
+    /// 而不是等 60 秒的常规周期。
+    #[test]
+    fn new_device_retries_within_a_warmup_window() {
+        let now=Instant::now();
+        let mut schedule=PollSchedule::default();
+        let ids=vec![("le".to_string(),1)];
+        assert!(schedule.begin_read(now,vec![]));
+        // 新设备出现：立刻读第一次
+        assert!(schedule.begin_read(now+Duration::from_secs(1),ids.clone()));
+        // 1 秒后再来一帧（没到 5 秒），不重复
+        assert!(!schedule.begin_read(now+Duration::from_secs(2),ids.clone()));
+        // 过了 5 秒仍在预热期：重试
+        assert!(schedule.begin_read(now+Duration::from_secs(6),ids.clone()));
+        // 预热期内继续每 5 秒重试一次
+        assert!(schedule.begin_read(now+Duration::from_secs(12),ids.clone()));
+        // 30 秒预热期过后，回到 60 秒周期：最近一次读取是 t=12，t=50 没到 60 秒不读，t=72 到点才读
+        assert!(!schedule.begin_read(now+Duration::from_secs(50),ids.clone()));
+        assert!(schedule.begin_read(now+Duration::from_secs(72),ids.clone()));
+    }
+
     #[test]
     fn bluetooth_poll_interval_and_reconnect() {
         let now=Instant::now();
@@ -212,8 +255,27 @@ mod tests {
         assert!(!schedule.begin_read(now+Duration::from_secs(59),ids.clone()));
         let next=now+Duration::from_secs(60);
         assert!(schedule.begin_read(next,ids));
-        assert!(schedule.begin_read(next,vec![("le".into(),2)]));
-        assert!(schedule.begin_read(next,vec![]));
+        // 新目标（换了一台设备）立刻读；设备全断开则等下一个周期。
+        assert!(schedule.begin_read(now+Duration::from_secs(61),vec![("le".into(),2)]));
+        assert!(!schedule.begin_read(now+Duration::from_secs(62),vec![]));
+        assert!(schedule.begin_read(now+Duration::from_secs(121),vec![]));
+    }
+
+    /// 首次连接：上一个目标是空的/别的设备，新目标出现时要立刻读一次，不能等满 60 秒。
+    #[test]
+    fn newly_connected_target_is_read_immediately() {
+        let now=Instant::now();
+        let mut schedule=PollSchedule::default();
+        // 上一轮已经念过「没有目标」。
+        assert!(schedule.begin_read(now,vec![]));
+        let fresh=vec![("le".to_string(),1)];
+        assert!(schedule.begin_read(now+Duration::from_secs(1), fresh.clone()),"刚连上的设备应立刻读取");
+        assert!(!schedule.begin_read(now+Duration::from_secs(2),fresh.clone()),"同一批目标不重复读");
+        // 换了一台（session 变了）同样要立刻读
+        assert!(schedule.begin_read(now+Duration::from_secs(3),vec![("le".into(),2)]));
+        // 同一批目标 60 秒后再读
+        assert!(!schedule.begin_read(now+Duration::from_secs(4),vec![("le".into(),2)]));
+        assert!(schedule.begin_read(now+Duration::from_secs(63),vec![("le".into(),2)]));
     }
 
     #[test]

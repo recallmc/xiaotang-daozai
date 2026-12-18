@@ -1,5 +1,17 @@
 # 更新记录
 
+## v0.6.75
+
+- **新连接蓝牙/外设时电量不准确**：
+  - 首次连接不再等满 60 秒才重读：`PollSchedule` 现在在「出现没见过的目标」时**立刻**读取一次，
+    并在连上后的 30 秒预热期内每 5 秒重试一次（第一次查询常撞上 Windows 电量节点尚未生成）。
+  - 断开 ≥10 秒再连回时，**丢弃上一段连接的读数**（含 Windows 缓存值），重新读；只是扫描抖动（<10 秒）
+    仍保留 Windows 读数但必须等下一次 ingest 才生效。
+  - 新增测试 `newly_connected_target_is_read_immediately`、`new_device_retries_within_a_warmup_window`、
+    `reconnect_after_a_real_gap_discards_the_old_windows_reading`；更新 `bluetooth_poll_interval_and_reconnect`。
+  - 排查过程与验证步骤见 `docs/bluetooth-battery-on-first-connect.md`。
+
+
 ## v0.6.74
 
 - **消息提醒「不点岛仔图标就不消失」**：`Unread::viewed_by` 以前对微信（`keep_unidentified=false`）有一条「任一方 pid 为 0 即算看过」的兜底 —— 一个 pid==0 的微信窗口在前台会把**所有**微信账号的未读当成看过；反过来，任何具体账号到前台又会顺手清掉 pid==0 的未知账号记录。现在前台的 pid 必须逐条对上，才允许清除。

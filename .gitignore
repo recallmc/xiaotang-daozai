@@ -16,3 +16,6 @@ Thumbs.db
 /beta/
 /编译并测试-Claude.cmd
 /编译测试版-Claude.cmd
+
+/cl.txt
+# Release packaging helper (MSVC /d1trimfile flags)

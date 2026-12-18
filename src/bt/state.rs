@@ -78,6 +78,8 @@ struct SourceReading { value:BatteryReading, active:bool }
 
 struct Entry {
     key:String,aliases:BTreeSet<String>,name:String,kind:DeviceKind,connected:bool,seen:bool,last_seen:Instant,session:u64,readings:Vec<SourceReading>,
+    /// 上一次被判定为「断开」的时刻。重新连上时用它判断是否要丢弃上一段连接的读数。
+    disconnected_at:Option<Instant>,
 }
 #[derive(Default)]
 pub(super) struct State {entries:Vec<Entry>,endpoints:Vec<Endpoint>,generation:u64}
@@ -91,7 +93,7 @@ impl State {
             if matches.is_empty(){
                 self.generation+=1;
                 let key=endpoint.address.as_deref().and_then(normalize_address).map(|v|format!("mac:{v}")).unwrap_or_else(||format!("endpoint:{}",endpoint.id.to_ascii_uppercase()));
-                self.entries.push(Entry{key,aliases:aliases.clone(),name:endpoint.name.clone(),kind:endpoint.kind,connected:true,seen:true,last_seen:now,session:self.generation,readings:vec![]});
+                self.entries.push(Entry{key,aliases:aliases.clone(),name:endpoint.name.clone(),kind:endpoint.kind,connected:true,seen:true,last_seen:now,session:self.generation,readings:vec![],disconnected_at:None});
                 continue;
             }
             let first=matches.remove(0);
@@ -103,16 +105,28 @@ impl State {
             let entry=&mut self.entries[first];
             if !entry.connected {
                 self.generation+=1;entry.session=self.generation;
-                // 重连后须重新取值，同一个 Windows 缓存值仍沿用首次观察时间。
-                entry.readings.retain(|r|r.value.source==BatterySource::Windows);
-                for r in &mut entry.readings {r.active=false;}
+                let gap=entry.disconnected_at.map_or(Duration::ZERO,|at|now.saturating_duration_since(at));
+                // 断开超过 10 秒再连回来：上一段连接的读数（含 Windows 缓存值）都不可信，全部丢掉重新读。
+                // 若只是扫描一帧的抖动（<10 秒），Windows 读数是同一段连接里刚取到的，保留它避免闪一下空值。
+                if gap>=Duration::from_secs(10) {
+                    entry.readings.clear();
+                } else {
+                    // 扫描抖动：保留旧值但它必须等下一次 ingest 才重新生效（active=false），
+                    // 免得用上一段连接的读数冒充当前连接。
+                    entry.readings.retain(|r|r.value.source==BatterySource::Windows);
+                    for r in &mut entry.readings {r.active=false;}
+                }
+                entry.disconnected_at=None;
             }
             // 同一轮按端点 ID 排序，优先使用首个端点的名称。
             if !entry.seen&&!endpoint.name.trim().is_empty() {entry.name.clone_from(&endpoint.name);}
             entry.aliases.extend(aliases);entry.connected=true;entry.seen=true;entry.last_seen=now;
             if entry.kind==DeviceKind::Other {entry.kind=endpoint.kind;}
         }
-        for entry in &mut self.entries {entry.connected=entry.seen;}
+        for entry in &mut self.entries {
+            if entry.connected&&!entry.seen {entry.disconnected_at=Some(now);}
+            entry.connected=entry.seen;
+        }
         self.entries.retain(|e|e.connected||now.saturating_duration_since(e.last_seen)<Duration::from_secs(600));
         self.endpoints=endpoints;
     }

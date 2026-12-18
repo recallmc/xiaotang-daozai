@@ -129,3 +129,29 @@ fn windows_cached_value_after_reconnect_needs_a_poll_and_keeps_age() {
     state.ingest(sample(&t.key,t.session,BatterySource::Windows,10,later-Duration::from_secs(1)));
     assert_eq!(state.devices(later)[0].battery,Some(20));
 }
+
+/// 重连（断开超过 10 秒）后，上一段连接的 Windows 缓存读数必须丢掉，等重新读。
+#[test]
+fn reconnect_after_a_real_gap_discards_the_old_windows_reading() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let ep = endpoint("ble", "AABBCCDDEE01", None);
+    state.discover(vec![ep.clone()], now);
+    let t = state.targets().remove(0);
+    state.ingest(sample(&t.key, t.session, BatterySource::Windows, 80, now));
+    assert_eq!(state.devices(now)[0].battery, Some(80));
+
+    // 真正断开一段时间再连回来。
+    state.discover(vec![], now + Duration::from_secs(30));
+    state.discover(vec![ep.clone()], now + Duration::from_secs(60));
+    let d = state.devices(now + Duration::from_secs(60)).remove(0);
+    assert!(d.connected);
+    assert_eq!(d.battery, None, "断开 30 秒后重连，旧读数不能直接沿用");
+    assert!(d.reading.is_none());
+
+    // 新连接重新读到才显示。
+    let t = state.targets().remove(0);
+    state.ingest(sample(&t.key, t.session, BatterySource::Windows, 55, now + Duration::from_secs(60)));
+    assert_eq!(state.devices(now + Duration::from_secs(60))[0].battery, Some(55));
+}
+
