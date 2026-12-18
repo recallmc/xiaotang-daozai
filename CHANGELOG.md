@@ -1,5 +1,14 @@
 # 更新记录
 
+## v0.6.74
+
+- **消息提醒「不点岛仔图标就不消失」**：`Unread::viewed_by` 以前对微信（`keep_unidentified=false`）有一条「任一方 pid 为 0 即算看过」的兜底 —— 一个 pid==0 的微信窗口在前台会把**所有**微信账号的未读当成看过；反过来，任何具体账号到前台又会顺手清掉 pid==0 的未知账号记录。现在前台的 pid 必须逐条对上，才允许清除。
+- `viewed_client` 去掉按来源清 `pid==0` 的那句（同一条兜底的另一处）。
+- `confirm_messenger_open` 改为只清「前台这个账号」对应的那一条未读：双开时看 A 账号不会把 B 的未读一起抹掉；唤起失败/切错账号时返回 false，保留原未读。
+- 主循环的唤起确认去掉重复的 `messengers.viewed_client`（`app.confirm_messenger_open` 已经在按 pid 精确清除）。
+- 新增测试：`confirming_one_account_keeps_other_accounts_of_the_same_client`、`foregrounding_the_client_main_window_clears_its_unread`；更新 `viewing_a_client_never_acknowledges_another_client_or_unknown_toast_account` 的断言。定位过程与日志证据见 `docs/messenger-unread-stale.md`。
+
+
 ## v0.6.73
 
 - **无线设备常驻显示不再被静默丢弃**：以前用「绝对宽度必须小于上限」判断，而常驻条本来就常常比上限宽（超出部分靠 `resident_fit` 等比缩小），于是整组永远被判为放不下、被静默隐藏 —— 用户怎么打开「常驻显示」都看不到设备，界面也没有说明。现在按缩放比判断（`MIN_RESIDENT_FIT = 0.75`）：能整组就整组，放不下降级为一台，缩到 0.75 以下才让出系统监测（性能条）；确实放不下时在设置页提示，并写一条 `diagnostics/resident.log`。

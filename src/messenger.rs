@@ -123,8 +123,15 @@ pub struct Unread {pub source:Messenger,pub pid:u32,pub window:isize}
 impl Unread {
     pub fn of(source:Messenger)->Self{Self{source,pid:0,window:0}}
     pub fn unidentified(self)->bool{self.pid==0 && self.source.adapter().keep_unidentified}
+    /// 前台这个 `pid` 是否等于这条未读的账号。
+    ///
+    /// 以前对微信（`keep_unidentified=false`）还有一条「任一方 pid 为 0 即算已查看」的兜底。
+    /// 它的原意是让不带进程号的旧式提醒也能被清掉，但代价是：只要前台被识别成一个
+    /// `pid==0` 的微信窗口，**所有**微信账号的未读都会被当成看过；反过来，只要有一个
+    /// 未读的 pid 是 0，任何一个具体账号到前台也会把这条「未知账号」的未读顺手清掉，
+    /// 而那可能是另一个账号的消息。前台的 pid 必须逐条对得上，才允许清除。
     pub fn viewed_by(self,source:Messenger,pid:u32)->bool{
-        self.source==source && (pid!=0 && self.pid==pid || !source.adapter().keep_unidentified && (pid==0 || self.pid==0))
+        self.source==source && pid!=0 && self.pid==pid
     }
 }
 
@@ -245,7 +252,11 @@ mod tests {
         assert!(!wx.viewed_by(Messenger::Qq,100));assert!(!qq.viewed_by(Messenger::Qq,200));
         assert!(qq.viewed_by(Messenger::Qq,100));
         assert!(!Unread::of(Messenger::Qq).viewed_by(Messenger::Qq,100));
-        assert!(Unread::of(Messenger::Wechat).viewed_by(Messenger::Wechat,100));
+        // 前台的 pid 必须和这条未读对得上：看一个具体账号不会清掉「未知账号」的记录，
+        // 一个 pid==0 的窗口也不会把具体账号的未读当成已查看。
+        assert!(!Unread::of(Messenger::Wechat).viewed_by(Messenger::Wechat,100));
+        assert!(!wx.viewed_by(Messenger::Wechat,0));
+        assert!(!wx.viewed_by(Messenger::Wechat,200),"看别的微信账号不清这条未读");
     }
     #[test]
     fn account_history_rejects_foreign_client_samples_and_keeps_notification_namespaces_separate(){

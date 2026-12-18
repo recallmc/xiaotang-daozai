@@ -264,3 +264,48 @@ fn qq_old_message_banners_never_rebind_to_a_new_window(){
     assert!(h.app.alerts.iter().chain(h.app.notice.iter()).all(|alert|alert.body!="旧窗口消息"),"QQ 旧消息横幅不能指向后来的新窗口");
     assert!(h.app.alerts.iter().chain(h.app.notice.iter()).any(|alert|alert.body=="新窗口消息" && alert.unread==Some(new)));
 }
+
+/// 唤起后「确认看到」只能清掉当前前台这个账号；同客户端其它账号的未读要保留。
+///
+/// 以前的实现是 `confirm_messenger_open` 调 `viewed_client(source, pid)`，
+/// 而 `viewed_client` 按「来源 + pid」清除——这在多开时会把同一来源其它账号
+/// （pid 不同、但 `keep_unidentified=false` 的微信曾用 pid==0 兜底）一并抹掉。
+#[test]
+fn confirming_one_account_keeps_other_accounts_of_the_same_client() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.wechat_notifications = true;
+    let a = Unread { source: Messenger::Wechat, pid: 100, window: 11 };
+    let b = Unread { source: Messenger::Wechat, pid: 200, window: 22 };
+    h.app.receive_messenger_reminder(a);
+    h.app.receive_messenger_reminder(b);
+    assert_eq!(h.app.pending_messengers, vec![a, b]);
+    // 前台是账号 100：只清它。
+    assert!(h.app.confirm_messenger_open(a, Some((Messenger::Wechat, 100))));
+    assert_eq!(h.app.pending_messengers, vec![b], "同客户端其它账号的未读不能被顺手清掉");
+    // 前台是别的账号，不能确认 a。
+    assert!(!h.app.confirm_messenger_open(b, Some((Messenger::Wechat, 100))));
+    assert_eq!(h.app.pending_messengers, vec![b]);
+    // 前台是 b 才清 b。
+    assert!(h.app.confirm_messenger_open(b, Some((Messenger::Wechat, 200))));
+    assert!(h.app.pending_messengers.is_empty());
+}
+
+/// 用户自己在微信/QQ 里看过了消息（前台是那个账号的主窗口），未读必须被清掉——
+/// 不需要经过「点击岛上的图标」这条路径。
+#[test]
+fn foregrounding_the_client_main_window_clears_its_unread() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.wechat_notifications = true;
+    let unread = Unread { source: Messenger::Wechat, pid: 100, window: 11 };
+    h.app.receive_wechat_reminder_from(unread.pid, unread.window);
+    assert_eq!(h.app.pending_messengers, vec![unread]);
+    // 主循环发现前台就是这个账号时的处理（与 main.rs 的前台分支一致）。
+    let source = Messenger::Wechat;
+    let pid = 100u32;
+    if h.app.pending_messengers.iter().any(|u| u.viewed_by(source, pid)) {
+        h.app.viewed_client(source, pid);
+    }
+    assert!(h.app.pending_messengers.is_empty(), "前台已是该账号主窗口，未读应立即清除");
+}

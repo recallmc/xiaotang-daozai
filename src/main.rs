@@ -132,9 +132,10 @@ impl Shell {
         if app::Messenger::OFFICE.contains(&unread.source)
             && unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize}!=unread.window{return false;}
         let foreground=self.messengers.foreground(&[unread.source]);
+        // 只在前台**确实就是这个账号**时才算看过；`app.confirm_messenger_open` 内部会按
+        // 来源 + pid 精确清除这一条，不会连带清掉同客户端其它账号的未读。
         if !self.app.confirm_messenger_open(unread,foreground){return false;}
         messenger::windows::trace(format!("唤起 {} 账号 {}：已在前台",unread.source.name(),unread.pid));
-        self.messengers.viewed_client(unread.source,unread.pid);
         true
     }
 

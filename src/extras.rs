@@ -429,14 +429,26 @@ impl App {
     }
     /// 只清已查看的账号；无法确认账号的 QQ 提醒由用户明确关闭。
     pub fn viewed_client(&mut self,source:crate::app::Messenger,pid:u32){
+        // 只清「前台这个 pid」名下的未读。以前还有一句
+        // `if !keep_unidentified { clear_account_notices(source, 0) }`：
+        // 对微信这类不支持未识别来源的客户端，只要有一个具体账号到前台，
+        // 就把 pid==0 的记录也当成看过清掉。可那条记录可能是另一个账号的消息，
+        // 于是「看过 A，B 的提醒也没了」。现在 pid 必须逐条对上才清。
         self.pending_messengers.retain(|u|!u.viewed_by(source,pid));
         if pid!=0{self.clear_account_notices(source,pid);}
-        if !source.adapter().keep_unidentified{self.clear_account_notices(source,0);}
         if !self.pending_messengers.iter().any(|u|u.source==source){self.clear_messenger_notices(source);}
     }
+    /// 唤起后确认当前前台是否就是「这一条未读」的账号。
+    ///
+    /// 以前只比 `(source, pid)`，而 `viewed_client` 又会把这个 pid 下**所有**未读一起清掉：
+    /// 唤起失败了、或者切过去的是同一客户端的另一个账号（双开、点了别的托盘图标），
+    /// 前台只要不是这条未读的账号就必须返回 false，不能顺手把别人的未读抹掉。
     pub fn confirm_messenger_open(&mut self,unread:crate::app::Unread,foreground:Option<(crate::app::Messenger,u32)>)->bool{
         if unread.pid==0 || foreground!=Some((unread.source,unread.pid)){return false;}
-        self.viewed_client(unread.source,unread.pid);
+        // 只清除「前台这个账号」对应的未读；同一进程里其它账号的记录要保留。
+        self.pending_messengers.retain(|u|!u.viewed_by(unread.source,unread.pid));
+        self.clear_account_notices(unread.source,unread.pid);
+        if !self.pending_messengers.iter().any(|u|u.source==unread.source){self.clear_messenger_notices(unread.source);}
         true
     }
     pub fn discard_unread(&mut self,unread:crate::app::Unread){
